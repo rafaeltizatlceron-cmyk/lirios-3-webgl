@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <title>Living Lilies - Bloom + Orbit Camera (WebGL)</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #040605; user-select: none; }
+    canvas { display: block; width: 100vw; height: 100vh; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const canvas = document.getElementById("c");
+const gl = canvas.getContext("webgl");
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = innerWidth * dpr;
+  canvas.height = innerHeight * dpr;
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+addEventListener("resize", resize);
+resize();
+
+// --- Interacción con mouse / touch para rotar y hacer zoom ---
+let rotYaw = 0.0;
+let rotPitch = 0.0;
+let zoomDist = 4.35;
+let isDragging = false;
+let lastX = 0, lastY = 0;
+
+canvas.addEventListener("pointerdown", e => {
+  isDragging = true;
+  lastX = e.clientX;
+  lastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+
+canvas.addEventListener("pointermove", e => {
+  if (!isDragging) return;
+  const dx = e.clientX - lastX;
+  const dy = e.clientY - lastY;
+  lastX = e.clientX;
+  lastY = e.clientY;
+  rotYaw += dx * 0.006;
+  rotPitch = Math.max(-1.1, Math.min(1.1, rotPitch + dy * 0.005));
+});
+
+canvas.addEventListener("pointerup", e => {
+  isDragging = false;
+  if (canvas.hasPointerCapture(e.pointerId)) {
+    canvas.releasePointerCapture(e.pointerId);
+  }
+});
+
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  zoomDist = Math.max(2.4, Math.min(7.5, zoomDist + e.deltaY * 0.002));
+}, { passive: false });
+
+// --- Álgebra vectorial ---
+const norm = v => {
+  const l = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0]/l, v[1]/l, v[2]/l];
+};
+const cross = (a, b) => [
+  a[1]*b[2] - a[2]*b[1],
+  a[2]*b[0] - a[0]*b[2],
+  a[0]*b[1] - a[1]*b[0]
+];
+const add = (a, b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]];
+const scale = (v, s) => [v[0]*s, v[1]*s, v[2]*s];
+
+function frame(center, axis) {
+  const Z = norm(axis);
+  let X = cross([0, 1, 0], Z);
+  if (Math.hypot(X[0], X[1], X[2]) < 1e-3) X = [1, 0, 0];
+  X = norm(X);
+  const Y = cross(Z, X);
+  return {
+    pt: p => add(center, add(add(scale(X, p[0]), scale(Y, p[1])), scale(Z, p[2]))),
+    dir: p => norm(add(add(scale(X, p[0]), scale(Y, p[1])), scale(Z, p[2])))
+  };
+}
+
+// --- Geometría paramétrica de pétalo de lirio ---
+function petalSurface(u, v, state, isInner) {
+  const len = isInner ? 1.62 : 1.56;
+  const maxW = isInner ? 0.48 : 0.39;
+
+  const baseTaper = Math.pow(u, 0.62);
+  const tipTaper = Math.pow(Math.max(0, 1.0 - u), 0.72);
+  const envelope = Math.sin(Math.PI * Math.pow(u, 0.82)) * 0.75 + 1.35 * baseTaper * tipTaper;
+  const width = maxW * envelope;
+  const x = v * width;
+
+  let radialOut, forwardZ;
+  if (state >= 0) {
+    const trumpet = Math.pow(u, 1.15) * (0.28 + 0.52 * state);
+    const recurve = Math.pow(Math.max(0, u - 0.32), 2.15) * (1.35 * state);
+    const twist = Math.pow(u, 2.2) * v * 0.14 * state;
+    radialOut = trumpet + recurve + twist;
+    forwardZ = u * len - Math.pow(Math.max(0, u - 0.45), 2.4) * (0.78 * state);
+  } else {
+    const droop = Math.pow(u, 1.4) * 0.95;
+    radialOut = 0.22 * u - droop;
+    forwardZ = u * len * 0.88;
+  }
+
+  const absV = Math.abs(v);
+  const midrib = -0.11 * (1.0 - Math.min(1.0, absV * 2.6)) * Math.sin(Math.PI * u);
+  const crossCup = -0.14 * (v * v) * Math.sin(Math.PI * Math.pow(u, 0.7));
+
+  const edgeFactor = Math.pow(absV, 2.4) * Math.sin(Math.PI * u);
+  const ruffleFreq = isInner ? 15.0 : 11.0;
+  const ruffleAmp = (state < 0 ? 0.09 : 0.052) * (isInner ? 1.2 : 0.85);
+  const ruffle = Math.sin(u * ruffleFreq + (v > 0 ? 0.4 : -0.4)) * edgeFactor * ruffleAmp;
+
+  const y = radialOut + midrib + crossCup + ruffle;
+  const z = forwardZ;
+  return [x, y, z];
+}
+
+// --- Nube de puntos: 168,400 vértices ---
+// Guardamos en aExtra: (uParam, flowerType, bloomPhase)
+const NUM_POINTS = 168400;
+const positions = new Float32Array(NUM_POINTS * 3);
+const colors = new Float32Array(NUM_POINTS * 3);
+const sizes = new Float32Array(NUM_POINTS);
+const extra = new Float32Array(NUM_POINTS * 3);
+
+let seed = 987654321;
+const rand = () => {
+  seed = (seed * 1664525 + 1013904223) >>> 0;
+  return seed / 4294967296;
+};
+
+// flowerType: 1.0 = flor abierta/floreciendo, 0.5 = capullo que abre, 0.0 = marchita, -1.0 = tallo/ambiente
+const flowers = [
+  { center: [-0.88,  0.82,  0.05], axis: [-0.30,  0.42, 0.85], state:  1.00, tint: [0.92, 0.11, 0.27], scale: 1.02, fType: 1.0, phase: 0.0 },
+  { center: [ 0.92,  0.76, -0.10], axis: [ 0.34,  0.36, 0.87], state:  0.96, tint: [0.95, 0.13, 0.29], scale: 1.00, fType: 1.0, phase: 1.7 },
+  { center: [-0.72, -0.62,  0.22], axis: [-0.22, -0.28, 0.93], state:  0.92, tint: [0.89, 0.10, 0.25], scale: 0.96, fType: 1.0, phase: 3.4 },
+  { center: [ 0.86, -0.78,  0.12], axis: [ 0.18, -0.88, 0.44], state: -0.50, tint: [0.76, 0.64, 0.24], scale: 0.88, fType: 0.0, phase: 2.1 },
+  { center: [ 0.25, -1.05, -0.15], axis: [ 0.12, -0.65, 0.75], state:  0.15, tint: [0.55, 0.68, 0.26], scale: 0.76, fType: 0.5, phase: 0.8 }
+];
+
+let idx = 0;
+const petalsTotalPts = 136000;
+
+for (let i = 0; i < petalsTotalPts; i++) {
+  const f = flowers[i % flowers.length];
+  const fr = frame(f.center, f.axis);
+
+  const petalIdx = i % 6;
+  const isInner = (petalIdx % 2 === 1);
+  const baseAngle = (petalIdx / 6) * Math.PI * 2 + (isInner ? 0.08 : 0.0);
+
+  const u = Math.pow(rand(), 0.78);
+  let vRaw = rand() * 2 - 1;
+  const isEdgeRim = rand() < 0.26;
+  if (isEdgeRim) {
+    vRaw = Math.sign(vRaw || 1) * (0.86 + 0.14 * rand());
+  }
+
+  const pLocal = scale(petalSurface(u, vRaw, f.state, isInner), f.scale);
+
+  const ca = Math.cos(baseAngle), sa = Math.sin(baseAngle);
+  const pRot = [
+    pLocal[0] * ca - pLocal[1] * sa,
+    pLocal[0] * sa + pLocal[1] * ca,
+    pLocal[2]
+  ];
+
+  const isHair = isEdgeRim && rand() < 0.28 && f.state > 0;
+  const hairOut = isHair ? (0.04 + rand() * 0.11) : 0.0;
+  const jitter = [
+    (rand() - 0.5) * 0.018 + (isHair ? Math.cos(baseAngle) * hairOut : 0),
+    (rand() - 0.5) * 0.018 + (isHair ? Math.sin(baseAngle) * hairOut : 0),
+    (rand() - 0.5) * 0.018 + (isHair ? (rand() - 0.5) * 0.08 : 0)
+  ];
+
+  const wPos = add(fr.pt(pRot), jitter);
+  positions[idx * 3 + 0] = wPos[0];
+  positions[idx * 3 + 1] = wPos[1];
+  positions[idx * 3 + 2] = wPos[2];
+
+  extra[idx * 3 + 0] = u;
+  extra[idx * 3 + 1] = f.fType;
+  extra[idx * 3 + 2] = f.phase;
+
+  if (isHair || (isEdgeRim && rand() < 0.45 && f.state > 0.5)) {
+    colors[idx * 3 + 0] = 0.96;
+    colors[idx * 3 + 1] = 0.95;
+    colors[idx * 3 + 2] = 0.97;
+    sizes[idx] = 1.1 + rand() * 1.4;
+  } else if (u < 0.22 && f.state > 0.3) {
+    const blend = u / 0.22;
+    colors[idx * 3 + 0] = 0.55 * (1 - blend) + f.tint[0] * blend;
+    colors[idx * 3 + 1] = 0.78 * (1 - blend) + f.tint[1] * blend;
+    colors[idx * 3 + 2] = 0.18 * (1 - blend) + f.tint[2] * blend;
+    sizes[idx] = 1.3 + rand() * 1.6;
+  } else if (u < 0.68 && Math.abs(vRaw) < 0.65 && rand() < 0.11 && f.state > 0.3) {
+    const darkSpot = rand() < 0.65;
+    colors[idx * 3 + 0] = darkSpot ? 0.38 : 0.96;
+    colors[idx * 3 + 1] = darkSpot ? 0.03 : 0.76;
+    colors[idx * 3 + 2] = darkSpot ? 0.10 : 0.14;
+    sizes[idx] = 1.7 + rand() * 2.0;
+  } else {
+    const shade = 0.62 + 0.45 * Math.sin(Math.PI * u * 0.85) + (1.0 - Math.abs(vRaw)) * 0.15;
+    colors[idx * 3 + 0] = Math.min(1, f.tint[0] * shade);
+    colors[idx * 3 + 1] = Math.min(1, f.tint[1] * shade);
+    colors[idx * 3 + 2] = Math.min(1, f.tint[2] * shade);
+    sizes[idx] = 1.1 + rand() * 1.7;
+  }
+  idx++;
+}
+
+// --- Estambres ---
+const stamenPts = 12400;
+for (let i = 0; i < stamenPts; i++) {
+  const f = flowers[i % 3];
+  const fr = frame(f.center, f.axis);
+  const stIdx = i % 6;
+  const ang = (stIdx / 6) * Math.PI * 2 + 0.52;
+
+  const t = rand();
+  const isAnther = t > 0.84;
+  const rOut = Math.pow(t, 1.35) * 0.42;
+  const zOut = t * 1.48 * f.scale;
+
+  let sx = Math.cos(ang) * rOut;
+  let sy = Math.sin(ang) * rOut - Math.pow(t, 2.2) * 0.18;
+  let sz = zOut;
+
+  if (isAnther) {
+    const aT = (rand() - 0.5) * 0.24;
+    sx += -Math.sin(ang) * aT + (rand() - 0.5) * 0.04;
+    sy +=  Math.cos(ang) * aT + (rand() - 0.5) * 0.04;
+    sz += (rand() - 0.5) * 0.05;
+  } else {
+    sx += (rand() - 0.5) * 0.015;
+    sy += (rand() - 0.5) * 0.015;
+  }
+
+  const wPos = fr.pt([sx, sy, sz]);
+  positions[idx * 3 + 0] = wPos[0];
+  positions[idx * 3 + 1] = wPos[1];
+  positions[idx * 3 + 2] = wPos[2];
+
+  extra[idx * 3 + 0] = t;
+  extra[idx * 3 + 1] = f.fType;
+  extra[idx * 3 + 2] = f.phase;
+
+  if (isAnther) {
+    colors[idx * 3 + 0] = 0.98;
+    colors[idx * 3 + 1] = 0.72 + rand() * 0.18;
+    colors[idx * 3 + 2] = 0.08;
+    sizes[idx] = 1.8 + rand() * 2.2;
+  } else {
+    colors[idx * 3 + 0] = 0.72;
+    colors[idx * 3 + 1] = 0.85;
+    colors[idx * 3 + 2] = 0.25;
+    sizes[idx] = 1.1 + rand() * 1.2;
+  }
+  idx++;
+}
+
+// --- Tallos y partículas ambientales ---
+for (; idx < NUM_POINTS; idx++) {
+  const isStem = rand() < 0.38;
+  if (isStem) {
+    const f = flowers[idx % flowers.length];
+    const t = rand();
+    positions[idx * 3 + 0] = f.center[0] * (1.0 - t * 0.65) + Math.sin(t * 3.0) * 0.08 + (rand() - 0.5) * 0.05;
+    positions[idx * 3 + 1] = f.center[1] - t * 2.6;
+    positions[idx * 3 + 2] = f.center[2] - t * 0.4 + (rand() - 0.5) * 0.05;
+    colors[idx * 3 + 0] = 0.22 + rand() * 0.15;
+    colors[idx * 3 + 1] = 0.58 + rand() * 0.25;
+    colors[idx * 3 + 2] = 0.24 + rand() * 0.12;
+    sizes[idx] = 1.1 + rand() * 1.4;
+    extra[idx * 3 + 0] = t;
+    extra[idx * 3 + 1] = -1.0;
+    extra[idx * 3 + 2] = rand() * 6.28;
+  } else {
+    positions[idx * 3 + 0] = (rand() - 0.5) * 5.2;
+    positions[idx * 3 + 1] = (rand() - 0.5) * 4.4;
+    positions[idx * 3 + 2] = (rand() - 0.5) * 3.8;
+    colors[idx * 3 + 0] = 0.88;
+    colors[idx * 3 + 1] = 0.90;
+    colors[idx * 3 + 2] = 0.94;
+    sizes[idx] = 0.9 + rand() * 2.1;
+    extra[idx * 3 + 0] = 0.5;
+    extra[idx * 3 + 1] = -1.0;
+    extra[idx * 3 + 2] = rand() * 6.28;
+  }
+}
+
+// --- Shaders GLSL con apertura en tiempo real y cámara orbital ---
+const vsSource = `
+  attribute vec3 aPos;
+  attribute vec3 aColor;
+  attribute float aSize;
+  attribute vec3 aExtra; // x = u (0..1 base a punta), y = fType, z = phase
+
+  uniform float uTime;
+  uniform float uAspect;
+  uniform float uYaw;
+  uniform float uPitch;
+  uniform float uZoom;
+
+  varying vec3 vColor;
+
+  void main() {
+    vec3 p = aPos;
+    float u = aExtra.x;
+    float fType = aExtra.y;
+    float phase = aExtra.z;
+
+    // Animación de florecimiento / apertura en tiempo real
+    if (fType >= 0.0) {
+      // Factor de apertura cíclico suave [0..1]
+      float cycle = 0.5 + 0.5 * sin(uTime * 0.55 + phase);
+      // Onda desde la base (u=0) hacia la punta (u=1)
+      float wave = clamp(cycle * 1.25 - u * 0.25, 0.0, 1.0);
+      float smoothBloom = smoothstep(0.0, 1.0, wave);
+
+      float bloomDelta = (fType > 0.7)
+        ? (smoothBloom - 0.5) * 0.26 * pow(u, 1.35)          // Flores principales abriéndose/pulsando
+        : (fType > 0.2)
+          ? smoothBloom * 0.68 * pow(u, 1.45)                // Capullo abriéndose hacia flor
+          : sin(uTime * 0.8 + phase) * 0.05 * pow(u, 1.5);   // Flor marchita con leve balanceo
+
+      // Expansión radial suave desde el eje central aproximado de cada flor
+      vec2 flowerCenterXY = (fType > 0.7)
+        ? vec2(sign(p.x) * 0.82, sign(p.y) * 0.72)
+        : (fType > 0.2 ? vec2(0.25, -1.05) : vec2(0.86, -0.78));
+
+      vec2 radialDir = p.xy - flowerCenterXY;
+      p.xy += radialDir * bloomDelta;
+      p.y += bloomDelta * 0.35;
+    }
+
+    // Brisa orgánica continua
+    p.x += sin(uTime * 1.15 + p.y * 1.8 + phase * 0.3) * 0.022;
+    p.y += cos(uTime * 0.95 + p.x * 1.6 + phase * 0.2) * 0.018;
+    p.z += sin(uTime * 1.05 + p.x * 2.0) * 0.015;
+
+    // Rotación Yaw (Y) y Pitch (X) controlada por mouse/touch + leve oscilación base
+    float yaw = uYaw + sin(uTime * 0.25) * 0.10;
+    float pitch = uPitch;
+
+    float cy = cos(yaw), sy = sin(yaw);
+    p.xz = mat2(cy, -sy, sy, cy) * p.xz;
+
+    float cp = cos(pitch), sp = sin(pitch);
+    p.yz = mat2(cp, -sp, sp, cp) * p.yz;
+
+    float zDist = max(0.5, uZoom - p.z);
+    gl_Position = vec4(
+      p.x / (zDist * 0.56 * uAspect),
+      p.y / (zDist * 0.56),
+      p.z * 0.18,
+      1.0
+    );
+    gl_PointSize = clamp(aSize * (5.4 / zDist), 1.0, 6.0);
+    vColor = aColor;
+  }
+`;
+
+const fsSource = `
+  precision mediump float;
+  varying vec3 vColor;
+  void main() {
+    vec2 uv = gl_PointCoord - 0.5;
+    float d = length(uv);
+    if (d > 0.5) discard;
+    float core = smoothstep(0.5, 0.05, d);
+    gl_FragColor = vec4(vColor, core * 0.85);
+  }
+`;
+
+function compile(type, src) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  return sh;
+}
+
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSource));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSource));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+function bindBuffer(data, attribName, itemSize) {
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, attribName);
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, itemSize, gl.FLOAT, false, 0, 0);
+}
+
+bindBuffer(positions, "aPos", 3);
+bindBuffer(colors, "aColor", 3);
+bindBuffer(sizes, "aSize", 1);
+bindBuffer(extra, "aExtra", 3);
+
+const uTimeLoc = gl.getUniformLocation(prog, "uTime");
+const uAspectLoc = gl.getUniformLocation(prog, "uAspect");
+const uYawLoc = gl.getUniformLocation(prog, "uYaw");
+const uPitchLoc = gl.getUniformLocation(prog, "uPitch");
+const uZoomLoc = gl.getUniformLocation(prog, "uZoom");
+
+gl.enable(gl.BLEND);
+gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+
+function render(now) {
+  gl.clearColor(0.015, 0.022, 0.018, 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+
+  gl.uniform1f(uTimeLoc, now * 0.001);
+  gl.uniform1f(uAspectLoc, canvas.width / canvas.height);
+  gl.uniform1f(uYawLoc, rotYaw);
+  gl.uniform1f(uPitchLoc, rotPitch);
+  gl.uniform1f(uZoomLoc, zoomDist);
+
+  gl.drawArrays(gl.POINTS, 0, NUM_POINTS);
+  requestAnimationFrame(render);
+}
+requestAnimationFrame(render);
+</script>
+</body>
+</html>
